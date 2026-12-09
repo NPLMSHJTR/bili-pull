@@ -1,0 +1,13 @@
+node_modules/
+dist/
+*.log
+*.tsbuildinfo
+
+# crawler output stays local, and off the system drive
+run/
+downloads/
+*.m4s
+*.mp4
+*.flv
+.env
+.DS_Store

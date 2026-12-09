@@ -1,0 +1,127 @@
+/**
+ * Endpoint wrappers, one method per resource.
+ *
+ * The class owns three things the raw endpoints do not: URL building, WBI signing
+ * where it is needed, and the small amount of normalisation that keeps callers
+ * from branching on whether a field arrived as `baseUrl` or `base_url`.
+ */
+
+import type { HttpClient } from "./http.js";
+import type { KeyCache, WbiKeys } from "./wbi.js";
+import { loadKeys, signQuery } from "./wbi.js";
+import type { PageRef, PlayUrl, PlayerData, SubtitleEntry, VideoInfo } from "./types.js";
+
+const API = "https://api.bilibili.com";
+
+/** DASH + HDR + 4K + Dolby audio + Dolby vision + 8K + AV1. */
+export const FNVAL_ALL = 16 | 64 | 128 | 256 | 512 | 1024 | 2048;
+
+export interface VideoId {
+  readonly kind: "bvid" | "aid";
+  readonly value: string;
+}
+
+/** Pull a BV id or an av number out of an id, a URL, or a share link body. */
+export function parseVideoId(input: string): VideoId | undefined {
+  const bv = /(BV[0-9A-Za-z]{10})/.exec(input);
+  if (bv?.[1] !== undefined) return { kind: "bvid", value: bv[1] };
+  const av = /(?:^|[^0-9A-Za-z])av(\d{1,15})/i.exec(input);
+  if (av?.[1] !== undefined) return { kind: "aid", value: av[1] };
+  return undefined;
+}
+
+export class BiliApi {
+  constructor(
+    private readonly client: HttpClient,
+    private readonly keys: KeyCache,
+  ) {}
+
+  private async signedUrl(path: string, params: Readonly<Record<string, string | number>>): Promise<string> {
+    const keys: WbiKeys = await loadKeys(this.client, this.keys);
+    const query = signQuery(params, keys, Math.floor(Date.now() / 1000));
+    return `${API}${path}?${query}`;
+  }
+
+  /** Metadata for one video, including its page list when the upload has several. */
+  async video(id: VideoId): Promise<VideoInfo> {
+    const query = id.kind === "bvid" ? `bvid=${id.value}` : `aid=${id.value}`;
+    const data = await this.client.getJson<VideoInfo>(`${API}/x/web-interface/view?${query}`);
+    if (data === undefined) throw new Error("view returned no data");
+    return data;
+  }
+
+  /** Pages of a multi-part upload; falls back to a single synthetic page. */
+  pages(video: VideoInfo): PageRef[] {
+    if (Array.isArray(video.pages) && video.pages.length > 0) return video.pages;
+    return [{ cid: video.cid, page: 1, part: video.title, duration: video.duration }];
+  }
+
+  async playurl(bvid: string, cid: number, quality = 127): Promise<PlayUrl> {
+    const query = [
+      `bvid=${encodeURIComponent(bvid)}`,
+      `cid=${cid}`,
+      `qn=${quality}`,
+      `fnval=${FNVAL_ALL}`,
+      "fourk=1",
+      "platform=pc",
+    ].join("&");
+    const data = await this.client.getJson<PlayUrl>(`${API}/x/player/playurl?${query}`);
+    if (data === undefined) throw new Error("playurl returned no data");
+    return data;
+  }
+
+  /** Raw danmaku payload; it is deflate-compressed XML, not JSON, and capped. */
+  async danmaku(cid: number): Promise<Uint8Array> {
+    return this.client.getBytes(`${API}/x/v1/dm/list.so?oid=${cid}`);
+  }
+
+  /** One six-minute protobuf segment of the full archive. */
+  async danmakuSegment(cid: number, aid: number, index: number): Promise<Uint8Array> {
+    return this.client.getBytes(
+      `${API}/x/v2/dm/web/seg.so?type=1&oid=${cid}&pid=${aid}&segment_index=${index}`,
+    );
+  }
+
+  /** Subtitle tracks, signed because the v2 player endpoint requires WBI. */
+  async subtitles(bvid: string, cid: number): Promise<SubtitleEntry[]> {
+    const url = await this.signedUrl("/x/player/wbi/v2", { bvid, cid });
+    const data = await this.client.getJson<PlayerData>(url);
+    return data?.subtitle?.list ?? [];
+  }
+
+  /** One subtitle track, decoded into timed lines. */
+  async subtitleBody(url: string): Promise<Array<{ from: number; to: number; content: string }>> {
+    const absolute = url.startsWith("//") ? `https:${url}` : url;
+    const data = await this.client.getJson<{ body?: Array<{ from: number; to: number; content: string }> }>(
+      absolute,
+    );
+    return data?.body ?? [];
+  }
+
+  /**
+   * Ask a WBI-only endpoint twice, unsigned and signed. Used by `bili-pull wbi`
+   * so the signing code has an observable pass/fail instead of a claim.
+   */
+  async wbiProbe(): Promise<{ unsignedCode: number; signedCode: number; title: string }> {
+    // `view/detail` is signed-only: unsigned calls come back -352 (risk control),
+    // signed calls return the video. That makes it a real oracle for the mixin
+    // table, unlike `playurl`, which answers without a signature too.
+    const path = "/x/web-interface/wbi/view/detail";
+    const params = { bvid: "BV1GJ411x7h7" };
+    const unsigned = await this.client
+      .getJson<unknown>(`${API}${path}?bvid=BV1GJ411x7h7`)
+      .then(() => 0)
+      .catch((error: unknown) => codeOf(error));
+    const signedUrl = await this.signedUrl(path, params);
+    const signed = await this.client
+      .getJson<{ View?: { title?: string } }>(signedUrl)
+      .then((data) => ({ code: 0, title: data?.View?.title ?? "" }))
+      .catch((error: unknown) => ({ code: codeOf(error), title: "" }));
+    return { unsignedCode: unsigned, signedCode: signed.code, title: signed.title };
+  }
+}
+
+function codeOf(error: unknown): number {
+  const candidate = error as { code?: unknown };
+  return typeof candidate.code === "number" ? candidate.code : -1;
+}
