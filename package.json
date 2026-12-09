@@ -1,7 +1,7 @@
 {
   "name": "bili-pull",
-  "version": "0.1.0",
-  "description": "A Bilibili downloader with range-resumed transfers, WBI signing and no bundled binaries.",
+  "version": "0.2.0",
+  "description": "A Bilibili downloader and player server: resumable DASH ranges, bangumi, live HLS/FLV recording, WBI signing, zero runtime dependencies.",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -33,8 +33,11 @@
     "bilibili",
     "downloader",
     "dash",
+    "hls",
     "wbi",
     "danmaku",
+    "bangumi",
+    "live",
     "typescript",
     "cli"
   ],

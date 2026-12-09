@@ -6,6 +6,7 @@
  * from branching on whether a field arrived as `baseUrl` or `base_url`.
  */
 
+import { BiliError } from "./errors.js";
 import type { HttpClient } from "./http.js";
 import type { KeyCache, WbiKeys } from "./wbi.js";
 import { loadKeys, signQuery } from "./wbi.js";
@@ -31,10 +32,37 @@ export function parseVideoId(input: string): VideoId | undefined {
 }
 
 export class BiliApi {
+  readonly fnval: number;
+  /** Base for the `/x/...` endpoints; overridable for a regional proxy. */
+  readonly base: string;
+
+  /** The client is exposed so the server can reuse it for account probes. */
   constructor(
-    private readonly client: HttpClient,
+    readonly client: HttpClient,
     private readonly keys: KeyCache,
-  ) {}
+    fnval: number = FNVAL_ALL,
+    apiHost?: string,
+  ) {
+    this.fnval = fnval;
+    this.base = apiHost === undefined || apiHost === "" ? API : `https://${apiHost}`;
+  }
+
+  /**
+   * GET an API path and return `data` — or another top-level key, because the
+   * pgc endpoints put their payload under `result` rather than `data`.
+   */
+  async raw<T>(path: string, key = "data"): Promise<T> {
+    return this.absolute<T>(`${this.base}${path}`, key);
+  }
+
+  /** Same as `raw`, for absolute URLs on another host (live, for example). */
+  async absolute<T>(url: string, key = "data"): Promise<T> {
+    const envelope = await this.client.getEnvelope<Record<string, unknown>>(url);
+    if (envelope.code !== 0) throw new BiliError(envelope.code, envelope.message, url);
+    const value = envelope.raw[key];
+    if (value === undefined) throw new Error(`response from ${url} has no "${key}"`);
+    return value as T;
+  }
 
   private async signedUrl(path: string, params: Readonly<Record<string, string | number>>): Promise<string> {
     const keys: WbiKeys = await loadKeys(this.client, this.keys);

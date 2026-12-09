@@ -45,6 +45,8 @@ export interface EnvelopeResult<T> {
   readonly code: number;
   readonly message: string;
   readonly data: T | undefined;
+  /** The whole parsed body, for endpoints that nest under `result` instead. */
+  readonly raw: Record<string, unknown>;
 }
 
 export interface RetryInfo {
@@ -179,7 +181,12 @@ export class HttpClient {
       const code = typeof envelope.code === "number" ? envelope.code : 0;
       const message = typeof envelope.message === "string" ? envelope.message : String(envelope.msg ?? "");
       if (RETRYABLE_CODES.has(code)) throw new BiliError(code, message, url);
-      return { code, message, data: envelope.data as T | undefined };
+      return {
+        code,
+        message,
+        data: envelope.data as T | undefined,
+        raw: parsed as Record<string, unknown>,
+      };
     }, options);
   }
 

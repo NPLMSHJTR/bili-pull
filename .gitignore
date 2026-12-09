@@ -10,4 +10,5 @@ downloads/
 *.mp4
 *.flv
 .env
+.cookie.json
 .DS_Store

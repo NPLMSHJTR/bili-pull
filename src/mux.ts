@@ -43,3 +43,18 @@ export function mux(video: string, audio: string, output: string): MuxResult {
   }
   return { ok: true, message: output };
 }
+
+/** Single-input remux, e.g. `.m4s` to `.mp4` without re-encoding. */
+export function remux(source: string, target: string): MuxResult {
+  const result = spawnSync(
+    "ffmpeg",
+    ["-hide_banner", "-loglevel", "error", "-y", "-i", source, "-c", "copy", target],
+    { encoding: "utf8", timeout: 600000 },
+  );
+  if (result.error !== undefined) return { ok: false, message: `ffmpeg could not be started: ${result.error.message}` };
+  if (result.status !== 0) {
+    const detail = (result.stderr ?? "").trim().split("\n").slice(-3).join(" ");
+    return { ok: false, message: `ffmpeg exited ${String(result.status)}: ${detail}` };
+  }
+  return { ok: true, message: target };
+}
