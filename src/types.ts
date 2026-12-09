@@ -69,6 +69,8 @@ export interface DashStream {
   frameRate?: string;
   frame_rate?: string;
   codecid?: number;
+  segmentBase?: SegmentBaseRef;
+  segment_base?: SegmentBaseRef;
 }
 
 export interface DashAudio extends DashStream {
@@ -76,9 +78,12 @@ export interface DashAudio extends DashStream {
   audioSamplingRate?: number;
 }
 
-export interface SegmentBase {
+/** Bilibili spells these two fields both ways across endpoints. */
+export interface SegmentBaseRef {
   Initialization?: string;
+  initialization?: string;
   indexRange?: string;
+  index_range?: string;
 }
 
 export interface Dash {

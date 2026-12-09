@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
-import { isAllowed, startServer } from "../src/server.js";
+import { startServer } from "../src/server.js";
 
 async function withServer(): Promise<{ url: string; dir: string; close: () => Promise<void> }> {
   await mkdir("run", { recursive: true });
@@ -39,14 +39,16 @@ test("the player page is served at the root", async () => {
   }
 });
 
-test("the stream proxy refuses hosts outside the allowlist", async () => {
+test("the stream proxy refuses a target this server did not sign", async () => {
   const harness = await withServer();
   try {
+    // A bare base64 URL is exactly what an SSRF attempt looks like to the proxy: no
+    // signature, so it is rejected before any request leaves the machine.
     const target = Buffer.from("http://169.254.169.254/latest/meta-data/", "utf8").toString("base64url");
     const response = await fetch(`${harness.url}api/stream?u=${target}`);
-    assert.equal(response.status, 403, "an arbitrary URL must not be proxied");
+    assert.equal(response.status, 403);
     const body = (await response.json()) as { error: string };
-    assert.match(body.error, /host not allowed/);
+    assert.match(body.error, /not signed/);
   } finally {
     await harness.close();
   }
@@ -55,20 +57,12 @@ test("the stream proxy refuses hosts outside the allowlist", async () => {
 test("the stream proxy rejects a malformed target", async () => {
   const harness = await withServer();
   try {
+    // No signature and no parseable URL: refused before anything is fetched.
     const response = await fetch(`${harness.url}api/stream?u=${Buffer.from("noscheme").toString("base64url")}`);
-    assert.equal(response.status, 400);
+    assert.equal(response.status, 403);
   } finally {
     await harness.close();
   }
-});
-
-test("isAllowed accepts Bilibili hosts and rejects lookalikes", () => {
-  assert.equal(isAllowed("https://upos-sz-mirrorhw.bilivideo.com/x"), true);
-  assert.equal(isAllowed("https://i0.hdslb.com/bfs/x.jpg"), true);
-  assert.equal(isAllowed("https://api.bilibili.com/x"), true);
-  assert.equal(isAllowed("https://bilivideo.com.evil.example/x"), false);
-  assert.equal(isAllowed("https://notbilibili.com/x"), false);
-  assert.equal(isAllowed("file:///etc/passwd"), false);
 });
 
 test("the file route refuses a path that escapes the directory", async () => {

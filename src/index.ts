@@ -42,7 +42,7 @@ export {
 } from "./playurl.js";
 export type { Availability, Codec, PickOptions } from "./playurl.js";
 export { playerHtml } from "./player.js";
-export { isAllowed, startServer } from "./server.js";
+export { startServer } from "./server.js";
 export type { RunningServer, ServerOptions } from "./server.js";
 export { readFields, readVarint } from "./protobuf.js";
 export type { ProtoField } from "./protobuf.js";

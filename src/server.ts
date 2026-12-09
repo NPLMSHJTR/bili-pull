@@ -14,11 +14,12 @@
  * the browser only receives that id in an HttpOnly cookie.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { basename, extname, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Readable } from "node:stream";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 
@@ -28,7 +29,8 @@ import { inflatePayload, parseDanmaku, parseDanmakuSegment } from "./danmaku.js"
 import { HttpClient } from "./http.js";
 import { remux } from "./mux.js";
 import { playerHtml } from "./player.js";
-import { pickAudio, pickVideo, urlsOf } from "./playurl.js";
+import { codecOf, pickAudio, pickVideo, resolveCodec, urlsOf } from "./playurl.js";
+import type { DashStream } from "./types.js";
 import type { KeyCache } from "./wbi.js";
 
 export interface ServerOptions {
@@ -44,17 +46,6 @@ export interface RunningServer {
   readonly url: string;
   close(): Promise<void>;
 }
-
-/** Hosts the stream proxy is willing to talk to. */
-const ALLOWED_SUFFIXES = [
-  ".bilivideo.com",
-  ".bilivideo.cn",
-  ".hdslb.com",
-  ".akamaized.net",
-  ".bilibili.com",
-  ".biliapi.net",
-  ".acplay.net",
-];
 
 const SESSION_COOKIE = "BILI_SESSION";
 const DANDAN_BASE = "https://api.acplay.net/api/v2/";
@@ -106,6 +97,12 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
 
     if (path === "/" || path === "/index.html") {
       sendText(response, 200, playerHtml(), "text/html; charset=utf-8");
+      return;
+    }
+    if (path === "/vendor/dash.all.min.js" || path === "/vendor/dash.LICENSE.md") {
+      const name = basename(path);
+      const file = resolve(fileURLToPath(new URL("../../vendor/", import.meta.url)), name);
+      serveAsset(response, file, name.endsWith(".js") ? "text/javascript; charset=utf-8" : "text/markdown; charset=utf-8");
       return;
     }
     if (path === "/api/health") {
@@ -183,18 +180,20 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         sendJson(response, 409, { ok: false, error: "this video has no DASH manifest" });
         return;
       }
-      sendText(response, 200, buildMpd(play), "application/dash+xml");
+      // Browsers decode AVC almost always, AV1 often, HEVC rarely. Default to AVC and
+      // let the caller ask for another codec explicitly.
+      const wanted = resolveCodec(url.searchParams.get("codec") ?? "avc");
+      const video = (play.dash.video ?? []).filter((stream) => codecOf(stream) === wanted);
+      const chosen = video.length > 0 ? video : (play.dash.video ?? []);
+      const audio = pickAudio(play);
+      sendText(response, 200, buildMpd(play.dash.duration ?? 0, chosen, audio === undefined ? [] : [audio]), "application/dash+xml");
       return;
     }
     if (path === "/api/stream") {
       const encoded = url.searchParams.get("u") ?? "";
       const target = decodeTarget(encoded);
       if (target === undefined) {
-        sendJson(response, 400, { ok: false, error: "missing or malformed stream target" });
-        return;
-      }
-      if (!isAllowed(target)) {
-        sendJson(response, 403, { ok: false, error: `host not allowed: ${new URL(target).hostname}` });
+        sendJson(response, 403, { ok: false, error: "stream target is missing or not signed by this server" });
         return;
       }
       const client = apiFor(request).client;
@@ -350,14 +349,36 @@ function toCookieHeader(jar: Record<string, string>): string {
     .join("; ");
 }
 
+/**
+ * Stream targets are signed, not filtered by host.
+ *
+ * A host allowlist looked safe and was wrong: Bilibili rotates its CDN domains
+ * (`.mcdn.bilivideo.cn`, per-node `*.edge.*` names) faster than any list stays
+ * correct, and a stale entry breaks playback for a legitimate URL. Signing instead
+ * means the proxy accepts exactly the URLs this process issued — no more, and no
+ * fewer.
+ */
+const SIGNING_KEY = randomBytes(32);
+
+function signPayload(payload: string): string {
+  return createHmac("sha256", SIGNING_KEY).update(payload).digest("base64url").slice(0, 22);
+}
+
 function encodeTarget(url: string): string {
-  return Buffer.from(url, "utf8").toString("base64url");
+  const payload = Buffer.from(url, "utf8").toString("base64url");
+  return `${payload}.${signPayload(payload)}`;
 }
 
 function decodeTarget(encoded: string): string | undefined {
-  if (encoded === "") return undefined;
+  const split = encoded.lastIndexOf(".");
+  if (split <= 0) return undefined;
+  const payload = encoded.slice(0, split);
+  const signature = encoded.slice(split + 1);
+  const expected = signPayload(payload);
+  if (signature.length !== expected.length) return undefined;
+  if (!timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return undefined;
   try {
-    const url = Buffer.from(encoded, "base64url").toString("utf8");
+    const url = Buffer.from(payload, "base64url").toString("utf8");
     const parsed = new URL(url);
     return parsed.protocol === "https:" || parsed.protocol === "http:" ? url : undefined;
   } catch {
@@ -365,13 +386,18 @@ function decodeTarget(encoded: string): string | undefined {
   }
 }
 
-export function isAllowed(url: string): boolean {
-  try {
-    const host = new URL(url).hostname.toLowerCase();
-    return ALLOWED_SUFFIXES.some((suffix) => host === suffix.slice(1) || host.endsWith(suffix));
-  } catch {
-    return false;
+function serveAsset(response: ServerResponse, file: string, type: string): void {
+  if (!existsSync(file)) {
+    sendJson(response, 404, { ok: false, error: "asset missing" });
+    return;
   }
+  const size = statSync(file).size;
+  response.writeHead(200, {
+    "content-type": type,
+    "content-length": String(size),
+    "cache-control": "public, max-age=604800",
+  });
+  createReadStream(file).pipe(response);
 }
 
 /** Accept only a bare file name, never a path. */
@@ -421,28 +447,18 @@ function serveFile(request: IncomingMessage, response: ServerResponse, dir: stri
   createReadStream(full).pipe(response);
 }
 
-function buildMpd(play: { dash?: { duration?: number; video?: unknown[]; audio?: unknown[] } }): string {
-  const dash = play.dash ?? {};
-  const duration = dash.duration ?? 0;
-  const videos = (dash.video ?? []) as Array<Record<string, unknown>>;
-  const audios = (dash.audio ?? []) as Array<Record<string, unknown>>;
-
-  const representation = (item: Record<string, unknown>, index: number, isVideo: boolean): string => {
-    const base = String(item["baseUrl"] ?? item["base_url"] ?? "");
-    const segmentBase = (item["segmentBase"] ?? item["segment_base"] ?? {}) as Record<string, unknown>;
+function buildMpd(duration: number, videos: readonly DashStream[], audios: readonly DashStream[]): string {
+  const representation = (item: DashStream, index: number): string => {
+    const base = item.baseUrl ?? item.base_url ?? "";
+    const segmentBase = (item.segmentBase ?? item.segment_base ?? {}) as Record<string, unknown>;
     const indexRange = segmentBase["indexRange"] ?? segmentBase["index_range"];
     const init = segmentBase["Initialization"] ?? segmentBase["initialization"];
     const attributes = [
-      `id="${String(item["id"] ?? index)}-${String(index)}"`,
-      `codecs="${escapeXml(String(item["codecs"] ?? ""))}"`,
-      `bandwidth="${String(item["bandwidth"] ?? 0)}"`,
-      ...(isVideo
-        ? [
-            `width="${String(item["width"] ?? 0)}"`,
-            `height="${String(item["height"] ?? 0)}"`,
-            `frameRate="${escapeXml(String(item["frameRate"] ?? item["frame_rate"] ?? "30"))}"`,
-          ]
-        : []),
+      `id="${String(item.id)}-${String(index)}"`,
+      `bandwidth="${String(item.bandwidth)}"`,
+      ...(typeof item.width === "number" && item.width > 0 ? [`width="${String(item.width)}"`] : []),
+      ...(typeof item.height === "number" && item.height > 0 ? [`height="${String(item.height)}"`] : []),
+      ...(item.frameRate !== undefined ? [`frameRate="${escapeXml(item.frameRate)}"`] : []),
     ].join(" ");
     const segment =
       indexRange === undefined || init === undefined
@@ -451,17 +467,26 @@ function buildMpd(play: { dash?: { duration?: number; video?: unknown[]; audio?:
     return `<Representation ${attributes}><BaseURL>/api/stream?u=${encodeTarget(base)}</BaseURL>${segment}</Representation>`;
   };
 
+  const adaptationSet = (contentType: "video" | "audio", items: readonly DashStream[]): string => {
+    if (items.length === 0) return "";
+    // `codecs` belongs on the AdaptationSet: dash.js builds the SourceBuffer from it,
+    // and an AdaptationSet without it fails with a codec mismatch at append time.
+    const codecs = escapeXml(items[0]?.codecs ?? "");
+    return [
+      `<AdaptationSet mimeType="${contentType}/mp4" contentType="${contentType}" codecs="${codecs}" ` +
+        'segmentAlignment="true" startWithSAP="1">',
+      items.map((item, index) => representation(item, index)).join(""),
+      "</AdaptationSet>",
+    ].join("");
+  };
+
   return [
     '<?xml version="1.0" encoding="utf-8"?>',
     `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT${String(duration)}S" ` +
       'minBufferTime="PT2S" profiles="urn:mpeg:dash:profile:isoff-live:2011">',
     "<Period>",
-    '<AdaptationSet mimeType="video/mp4" contentType="video" segmentAlignment="true" startWithSAP="1">',
-    videos.map((item, index) => representation(item, index, true)).join(""),
-    "</AdaptationSet>",
-    '<AdaptationSet mimeType="audio/mp4" contentType="audio" segmentAlignment="true" startWithSAP="1">',
-    audios.map((item, index) => representation(item, index, false)).join(""),
-    "</AdaptationSet>",
+    adaptationSet("video", videos),
+    adaptationSet("audio", audios),
     "</Period>",
     "</MPD>",
   ].join("\n");
