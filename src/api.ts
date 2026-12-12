@@ -127,7 +127,7 @@ export class BiliApi {
       url = await this.signedUrl("/x/player/wbi/playurl", params);
     } catch {
       const query = new URLSearchParams(
-        Object.entries(params).map(([k, v]) => [k, String(v)]),
+        Object.entries(params).map(([k, v]): [string, string] => [k, String(v)]),
       ).toString();
       url = `${this.base}/x/player/playurl?${query}`;
     }
