@@ -5,10 +5,9 @@
  *
  * - **It binds 127.0.0.1 by default.** The reference listens on 0.0.0.0, which
  *   publishes an open URL proxy to the whole local network.
- * - **`/api/stream` only proxies an allowlist of Bilibili hosts.** The reference
+ * - **`/api/stream` only proxies targets signed by this server.** The reference
  *   takes any URL in the query string, which turns the server into an SSRF gadget
- *   for anything else on the machine. The target is also base64-encoded so that a
- *   signed URL cannot be mangled by query parsing.
+ *   for anything else on the machine.
  *
  * Cookies never leave the server: login stores them in memory under a random id and
  * the browser only receives that id in an HttpOnly cookie.
@@ -48,11 +47,26 @@ export interface RunningServer {
 }
 
 const SESSION_COOKIE = "BILI_SESSION";
+const SESSION_TTL_MS = 15 * 24 * 60 * 60 * 1000;
+const MAX_SESSIONS = 512;
 const DANDAN_BASE = "https://api.acplay.net/api/v2/";
 
 interface Session {
   readonly cookie: string;
   readonly createdAt: number;
+}
+
+function pruneSessions(sessions: Map<string, Session>, now = Date.now()): void {
+  for (const [id, session] of sessions.entries()) {
+    if (now - session.createdAt > SESSION_TTL_MS) {
+      sessions.delete(id);
+    }
+  }
+  while (sessions.size > MAX_SESSIONS) {
+    const oldest = sessions.keys().next().value;
+    if (oldest === undefined) break;
+    sessions.delete(oldest);
+  }
 }
 
 export async function startServer(options: ServerOptions): Promise<RunningServer> {
@@ -88,8 +102,6 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   });
 
   async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    // A request target of "//" parses as a protocol-relative URL and throws; drop
-    // the extra slash so a sloppy client gets the player instead of a 500.
     const raw = request.url ?? "/";
     const target = raw.startsWith("//") ? `/${raw.slice(2)}` : raw;
     const url = new URL(target, `http://${request.headers.host ?? "localhost"}`);
@@ -106,7 +118,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       return;
     }
     if (path === "/api/health") {
-      sendJson(response, 200, { ok: true, version: "0.2.0" });
+      sendJson(response, 200, { ok: true, version: "0.2.1" });
       return;
     }
     if (path === "/api/login/qr") {
@@ -120,6 +132,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       if (result.phase === "confirmed" && result.cookies !== undefined) {
         const id = randomUUID();
         sessions.set(id, { cookie: toCookieHeader(result.cookies), createdAt: Date.now() });
+        pruneSessions(sessions);
         response.setHeader(
           "Set-Cookie",
           `${SESSION_COOKIE}=${id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${String(60 * 60 * 24 * 15)}`,
@@ -180,8 +193,6 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         sendJson(response, 409, { ok: false, error: "this video has no DASH manifest" });
         return;
       }
-      // Browsers decode AVC almost always, AV1 often, HEVC rarely. Default to AVC and
-      // let the caller ask for another codec explicitly.
       const wanted = resolveCodec(url.searchParams.get("codec") ?? "avc");
       const video = (play.dash.video ?? []).filter((stream) => codecOf(stream) === wanted);
       const chosen = video.length > 0 ? video : (play.dash.video ?? []);
@@ -224,8 +235,6 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       const aid = Number.parseInt(url.searchParams.get("aid") ?? "0", 10);
       const seg = Number.parseInt(url.searchParams.get("seg") ?? "1", 10);
       const { api } = apiFor(request);
-      // Protobuf segments carry the full archive; the XML endpoint is the fallback
-      // for videos whose segments are unavailable (region locks, old uploads).
       const items = await api
         .danmakuSegment(cid, aid, seg)
         .then((payload) => parseDanmakuSegment(payload))
@@ -257,9 +266,6 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       return;
     }
     if (path === "/api/to-mp4") {
-      // Remuxes an existing file in the download directory. The reference accepts an
-      // arbitrary request body here; taking a name instead keeps the route from
-      // becoming a general-purpose transcoder on the user's machine.
       const safe = plainName(url.searchParams.get("name") ?? "");
       if (safe === undefined) {
         sendJson(response, 400, { ok: false, error: "name must be a plain file name" });
@@ -331,6 +337,7 @@ function describe(error: unknown): string {
 }
 
 function sessionCookie(request: IncomingMessage, sessions: Map<string, Session>): string | undefined {
+  pruneSessions(sessions);
   const header = request.headers.cookie ?? "";
   for (const part of header.split(";")) {
     const index = part.indexOf("=");
@@ -349,15 +356,6 @@ function toCookieHeader(jar: Record<string, string>): string {
     .join("; ");
 }
 
-/**
- * Stream targets are signed, not filtered by host.
- *
- * A host allowlist looked safe and was wrong: Bilibili rotates its CDN domains
- * (`.mcdn.bilivideo.cn`, per-node `*.edge.*` names) faster than any list stays
- * correct, and a stale entry breaks playback for a legitimate URL. Signing instead
- * means the proxy accepts exactly the URLs this process issued — no more, and no
- * fewer.
- */
 const SIGNING_KEY = randomBytes(32);
 
 function signPayload(payload: string): string {
@@ -469,8 +467,6 @@ function buildMpd(duration: number, videos: readonly DashStream[], audios: reado
 
   const adaptationSet = (contentType: "video" | "audio", items: readonly DashStream[]): string => {
     if (items.length === 0) return "";
-    // `codecs` belongs on the AdaptationSet: dash.js builds the SourceBuffer from it,
-    // and an AdaptationSet without it fails with a codec mismatch at append time.
     const codecs = escapeXml(items[0]?.codecs ?? "");
     return [
       `<AdaptationSet mimeType="${contentType}/mp4" contentType="${contentType}" codecs="${codecs}" ` +

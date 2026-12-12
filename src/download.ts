@@ -12,9 +12,10 @@
  * - the assembled file is checked against the advertised length, and only then
  *   renamed into place.
  *
- * The server is probed once with `Range: bytes=0-0`. If it answers `206` with a
- * `Content-Range`, ranges are supported and the file is split; if it answers `200`
- * the whole body comes down in one stream. Guessing would corrupt files silently.
+ * The server is probed with `Range: bytes=0-0` across mirrors until one succeeds.
+ * If it answers `206` with a `Content-Range`, ranges are supported and the file is
+ * split; if it answers `200` the whole body comes down in one stream. Guessing
+ * would corrupt files silently.
  */
 
 import { createReadStream, createWriteStream, existsSync } from "node:fs";
@@ -88,6 +89,31 @@ export async function probe(client: HttpClient, url: string, signal?: AbortSigna
   return { total: Number.isFinite(length) ? length : 0, ranged: false };
 }
 
+/** Probe mirrors in order and promote the first healthy mirror to the front. */
+async function probeAny(
+  client: HttpClient,
+  urls: readonly string[],
+  signal?: AbortSignal,
+): Promise<{ probed: Probe; orderedUrls: readonly string[] }> {
+  let lastError: unknown;
+  for (let index = 0; index < urls.length; index += 1) {
+    const candidate = urls[index];
+    if (candidate === undefined) continue;
+    try {
+      const probed = await probe(client, candidate, signal);
+      if (probed.total <= 0) {
+        lastError = new Error("server did not report a length; cannot place ranges safely");
+        continue;
+      }
+      const orderedUrls = [candidate, ...urls.slice(0, index), ...urls.slice(index + 1)];
+      return { probed, orderedUrls };
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("all mirrors failed during probe");
+}
+
 export async function download(options: DownloadOptions): Promise<DownloadResult> {
   const { client, urls, dest } = options;
   const jobs = Math.max(1, options.jobs ?? 4);
@@ -97,10 +123,8 @@ export async function download(options: DownloadOptions): Promise<DownloadResult
   const resume = options.resume ?? true;
 
   if (urls.length === 0) throw new Error("no URLs to download");
-  const primary = urls[0];
-  if (primary === undefined) throw new Error("no URLs to download");
 
-  const probed = await probe(client, primary, options.signal);
+  const { probed, orderedUrls } = await probeAny(client, urls, options.signal);
   const total = options.maxBytes === undefined ? probed.total : Math.min(probed.total, options.maxBytes);
   if (total <= 0) throw new Error("server did not report a length; cannot place ranges safely");
 
@@ -109,7 +133,7 @@ export async function download(options: DownloadOptions): Promise<DownloadResult
   // `jobs === 1` still uses the chunk path: a single worker over many ranges is
   // resumable, whereas one stream of the whole file is not.
   if (!probed.ranged || total <= chunkSize) {
-    const written = await streamWhole(client, primary, dest, total, options);
+    const written = await streamWhole(client, orderedUrls, dest, total, options);
     return { path: dest, bytes: written, chunks: 1, resumedBytes: 0, ranged: probed.ranged };
   }
 
@@ -163,7 +187,7 @@ export async function download(options: DownloadOptions): Promise<DownloadResult
 
       // Counted once, on success: a retried range would otherwise be counted
       // twice, once for the bytes that arrived before the failure.
-      const bytes = await fetchRange(client, urls, bound, path, options.signal);
+      const bytes = await fetchRange(client, orderedUrls, bound, path, options.signal);
       if (bytes !== expected) {
         throw new Error(`range ${String(index)} produced ${String(bytes)} bytes, expected ${String(expected)}`);
       }
@@ -283,47 +307,59 @@ async function fetchRange(
 
 async function streamWhole(
   client: HttpClient,
-  url: string,
+  urls: readonly string[],
   dest: string,
   total: number,
   options: DownloadOptions,
 ): Promise<number> {
   const staging = `${dest}.tmp`;
-  const response = await client.getResponse(url, options.signal === undefined ? {} : { signal: options.signal });
-  const body = response.body;
-  if (body === null) throw new Error("empty response body");
-
-  // `total` is already clamped to `maxBytes`, so it doubles as the byte cap here.
   const cap = total;
-  const handle = await open(staging, "w");
-  let received = 0;
-  try {
-    for await (const chunk of Readable.fromWeb(body as unknown as NodeReadableStream)) {
-      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-      const piece = received + buffer.length > cap ? buffer.subarray(0, cap - received) : buffer;
-      await handle.write(piece);
-      received += piece.length;
-      options.onProgress?.({
-        received,
-        total: cap,
-        ratio: cap === 0 ? 0 : received / cap,
-        chunksDone: 1,
-        chunksTotal: 1,
-      });
-      if (received >= cap) {
-        await body.cancel().catch(() => undefined);
-        break;
+  let lastError: unknown;
+
+  for (const url of urls) {
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      const response = await client.getResponse(url, options.signal === undefined ? {} : { signal: options.signal });
+      const body = response.body;
+      if (body === null) throw new Error("empty response body");
+
+      handle = await open(staging, "w");
+      let received = 0;
+      for await (const chunk of Readable.fromWeb(body as unknown as NodeReadableStream)) {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+        const piece = received + buffer.length > cap ? buffer.subarray(0, cap - received) : buffer;
+        await handle.write(piece);
+        received += piece.length;
+        options.onProgress?.({
+          received,
+          total: cap,
+          ratio: cap === 0 ? 0 : received / cap,
+          chunksDone: 1,
+          chunksTotal: 1,
+        });
+        if (received >= cap) {
+          await body.cancel().catch(() => undefined);
+          break;
+        }
       }
+      await handle.close();
+      handle = undefined;
+
+      if (cap > 0 && received !== cap) {
+        throw new Error(`downloaded ${String(received)} bytes but expected ${String(cap)}`);
+      }
+      await rm(dest, { force: true });
+      await rename(staging, dest);
+      return received;
+    } catch (error) {
+      lastError = error;
+      if (handle !== undefined) await handle.close().catch(() => undefined);
+      await rm(staging, { force: true }).catch(() => undefined);
+      if (options.signal?.aborted === true) throw error;
     }
-  } finally {
-    await handle.close();
   }
-  if (cap > 0 && received !== cap) {
-    throw new Error(`downloaded ${String(received)} bytes but expected ${String(cap)}`);
-  }
-  await rm(dest, { force: true });
-  await rename(staging, dest);
-  return received;
+
+  throw lastError instanceof Error ? lastError : new Error("all mirrors failed");
 }
 
 async function assemble(partsDir: string, count: number, dest: string): Promise<void> {

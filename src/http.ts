@@ -23,6 +23,8 @@ import { BiliError, RETRYABLE_CODES, StatusError, TransportError, describeError,
 export interface HttpClientOptions {
   /** Minimum spacing between two outgoing requests, in milliseconds. */
   readonly minIntervalMs?: number;
+  /** Optional random jitter added to each RateGate interval, in milliseconds. */
+  readonly jitterMs?: number;
   /** Total attempts per request, including the first. */
   readonly attempts?: number;
   /** Base for exponential backoff, in milliseconds. */
@@ -33,7 +35,7 @@ export interface HttpClientOptions {
   readonly cookie?: string;
   readonly userAgent?: string;
   readonly referer?: string;
-  /** Per-request timeout, in milliseconds. */
+  /** Per-request timeout, in milliseconds (header-only for streaming responses). */
   readonly timeoutMs?: number;
   /** Called once per retry, useful for CLI feedback. */
   readonly onRetry?: (info: RetryInfo) => void;
@@ -60,25 +62,35 @@ export interface RequestOptions {
   readonly signal?: AbortSignal;
   /** Extra headers, e.g. a `Range` header for chunked downloads. */
   readonly headers?: Readonly<Record<string, string>>;
+  /**
+   * When true, `timeoutMs` applies only until response headers arrive so long-lived
+   * body streams (live FLV recording, large media downloads) are not aborted mid-stream.
+   */
+  readonly stream?: boolean;
 }
 
 const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+  "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /** One request per interval, strictly ordered. */
 export class RateGate {
   private nextAt = 0;
   private tail: Promise<void> = Promise.resolve();
 
-  constructor(private readonly intervalMs: number) {}
+  constructor(
+    private readonly intervalMs: number,
+    private readonly jitterMs = 0,
+    private readonly random: () => number = Math.random,
+  ) {}
 
   acquire(signal?: AbortSignal): Promise<void> {
     const ticket = this.tail.then(async () => {
       const wait = Math.max(0, this.nextAt - Date.now());
       if (wait > 0) await sleep(wait, signal);
       const now = Date.now();
-      this.nextAt = Math.max(now, this.nextAt) + this.intervalMs;
+      const extra = this.jitterMs > 0 ? Math.round(this.random() * this.jitterMs) : 0;
+      this.nextAt = Math.max(now, this.nextAt) + this.intervalMs + extra;
     });
     this.tail = ticket.then(
       () => undefined,
@@ -112,6 +124,7 @@ export class HttpClient {
   private readonly backoffBaseMs: number;
   private readonly backoffCapMs: number;
   private readonly cookie: string | undefined;
+  private readonly extraCookies = new Map<string, string>();
   private readonly userAgent: string;
   private readonly referer: string;
   private readonly timeoutMs: number;
@@ -119,7 +132,8 @@ export class HttpClient {
   private readonly random: () => number;
 
   constructor(options: HttpClientOptions = {}) {
-    this.gate = new RateGate(options.minIntervalMs ?? 350);
+    this.random = options.random ?? Math.random;
+    this.gate = new RateGate(options.minIntervalMs ?? 350, options.jitterMs ?? 0, this.random);
     this.attempts = options.attempts ?? 4;
     this.backoffBaseMs = options.backoffBaseMs ?? 800;
     this.backoffCapMs = options.backoffCapMs ?? 15000;
@@ -128,7 +142,32 @@ export class HttpClient {
     this.referer = options.referer ?? "https://www.bilibili.com/";
     this.timeoutMs = options.timeoutMs ?? 20000;
     this.onRetry = options.onRetry;
-    this.random = options.random ?? Math.random;
+  }
+
+  /** Store an in-memory supplementary cookie (e.g. `buvid3`) without mutating disk state. */
+  setExtraCookie(name: string, value: string): void {
+    if (name !== "" && value !== "") this.extraCookies.set(name, value);
+  }
+
+  /** Check whether a cookie key is already present in caller or supplementary cookies. */
+  hasCookie(name: string): boolean {
+    if (this.extraCookies.has(name)) return true;
+    if (this.cookie === undefined || this.cookie === "") return false;
+    return this.cookie
+      .split(";")
+      .some((part) => part.trim().startsWith(`${name}=`));
+  }
+
+  private buildCookieHeader(): string | undefined {
+    const parts: string[] = [];
+    if (this.cookie !== undefined && this.cookie !== "") parts.push(this.cookie);
+    for (const [name, value] of this.extraCookies.entries()) {
+      const alreadyInCaller =
+        this.cookie !== undefined &&
+        this.cookie.split(";").some((part) => part.trim().startsWith(`${name}=`));
+      if (!alreadyInCaller) parts.push(`${name}=${value}`);
+    }
+    return parts.length > 0 ? parts.join("; ") : undefined;
   }
 
   /** Run one request through the gate, retrying failures the error type allows. */
@@ -204,9 +243,13 @@ export class HttpClient {
     return this.request(url, async (response) => new Uint8Array(await response.arrayBuffer()), options);
   }
 
-  /** Hand back a live response; the caller owns the body stream. */
+  /**
+   * Hand back a live response; the caller owns the body stream.
+   * Timeout applies only until headers arrive so live recordings and large streams
+   * are not aborted mid-body.
+   */
   async getResponse(url: string, options: RequestOptions = {}): Promise<Response> {
-    return this.request(url, async (response) => response, options);
+    return this.request(url, async (response) => response, { ...options, stream: true });
   }
 
   private async once(url: string, options: RequestOptions): Promise<Response> {
@@ -217,12 +260,44 @@ export class HttpClient {
       "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6",
       ...options.headers,
     };
-    if (this.cookie !== undefined && this.cookie !== "") headers.Cookie = this.cookie;
+    const cookieHeader = this.buildCookieHeader();
+    if (cookieHeader !== undefined) headers.Cookie = cookieHeader;
+
+    let response: Response;
+    if (options.stream === true) {
+      const controller = new AbortController();
+      const onCallerAbort = (): void => {
+        controller.abort(options.signal?.reason);
+      };
+      if (options.signal?.aborted === true) {
+        controller.abort(options.signal.reason);
+      } else {
+        options.signal?.addEventListener("abort", onCallerAbort, { once: true });
+      }
+      const timer = setTimeout(() => {
+        controller.abort(new DOMException("request header timeout", "TimeoutError"));
+      }, this.timeoutMs);
+
+      try {
+        response = await fetch(url, { headers, signal: controller.signal, redirect: "follow" });
+      } catch (error) {
+        options.signal?.removeEventListener("abort", onCallerAbort);
+        throw new TransportError(describeError(error), error);
+      } finally {
+        // Clear header timeout as soon as headers arrive so streaming body is unbounded.
+        clearTimeout(timer);
+      }
+      if (!response.ok) {
+        options.signal?.removeEventListener("abort", onCallerAbort);
+        await response.arrayBuffer().catch(() => undefined);
+        throw new StatusError(response.status, url);
+      }
+      return response;
+    }
 
     const timeout = AbortSignal.timeout(this.timeoutMs);
     const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
 
-    let response: Response;
     try {
       response = await fetch(url, { headers, signal, redirect: "follow" });
     } catch (error) {

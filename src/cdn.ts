@@ -61,9 +61,11 @@ export function applyCdn(stream: DashStream, plan: CdnPlan): DashStream {
   const backups = stream.backupUrl ?? stream.backup_url ?? [];
   const rewrittenPrimary = primary === undefined ? undefined : replaceHost(primary, plan.main);
   const rewrittenBackups =
-    backups.length === 0
-      ? backups
-      : backups.flatMap((url) => plan.backups.map((host) => replaceHost(url, host)));
+    backups.length > 0
+      ? backups.flatMap((url) => plan.backups.map((host) => replaceHost(url, host)))
+      : primary === undefined
+        ? []
+        : plan.backups.filter((host) => host !== plan.main).map((host) => replaceHost(primary, host));
 
   return {
     ...stream,

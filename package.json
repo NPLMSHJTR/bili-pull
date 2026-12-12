@@ -1,6 +1,6 @@
 {
   "name": "bili-pull",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "A Bilibili downloader and player server: resumable DASH ranges, bangumi, live HLS/FLV recording, WBI signing, zero runtime dependencies.",
   "license": "MIT",
   "type": "module",

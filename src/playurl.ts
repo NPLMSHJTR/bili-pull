@@ -139,9 +139,13 @@ export function pickAudio(play: PlayUrl, prefer: "auto" | "dolby" | "flac" = "au
   const normal = play.dash?.audio ?? [];
 
   // A preference is a group ordering, so a preferred track wins even when a
-  // higher-bandwidth AAC track exists. "auto" pools everything and takes the max.
+  // higher-bandwidth track exists. "auto" pools everything and takes the max.
   const groups: DashAudio[][] =
-    prefer === "flac" ? [flac, dolby, normal] : prefer === "dolby" ? [dolby, flac, normal] : [dolby, flac, normal];
+    prefer === "flac"
+      ? [flac, dolby, normal]
+      : prefer === "dolby"
+        ? [dolby, flac, normal]
+        : [[...flac, ...dolby, ...normal]];
 
   for (const group of groups) {
     if (group.length > 0) {

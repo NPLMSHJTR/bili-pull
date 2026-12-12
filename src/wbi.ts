@@ -96,11 +96,12 @@ export async function loadKeys(
   client: HttpClient,
   cache: KeyCache,
   ttlMs = 60 * 60 * 1000,
+  apiBase = "https://api.bilibili.com",
 ): Promise<WbiKeys> {
   if (cache.keys !== undefined && Date.now() - cache.fetchedAt < ttlMs) return cache.keys;
   // Deliberately lenient: `nav` answers -101 without a cookie and still includes
   // the keys, so the envelope code cannot gate this call.
-  const envelope = await client.getEnvelope<NavData>("https://api.bilibili.com/x/web-interface/nav");
+  const envelope = await client.getEnvelope<NavData>(`${apiBase}/x/web-interface/nav`);
   const data = envelope.data;
   const imgUrl = data?.wbi_img?.img_url;
   const subUrl = data?.wbi_img?.sub_url;
